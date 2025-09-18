@@ -6,10 +6,12 @@ import AudioControls from "@/components/AudioControls";
 import DeviceGrid from "@/components/DeviceGrid";
 import AudioVisualizer from "@/components/AudioVisualizer";
 import SyncStatus from "@/components/SyncStatus";
+import StreamingStatus from "@/components/StreamingStatus";
 import type { Device } from "@/components/DeviceGrid";
 import { webSocketClient } from "@/lib/websocket";
 import { audioCapture } from "@/lib/audioCapture";
 import { timeSyncClient } from "@/lib/timeSync";
+import { webRTCClient } from "@/lib/webrtc";
 import { useToast } from "@/hooks/use-toast";
 
 interface AudioSource {
@@ -46,6 +48,14 @@ export default function Home() {
     clockOffset: 0,
     networkLatency: 0,
     accuracy: 'unknown'
+  });
+  
+  // WebRTC streaming state
+  const [streamingStatus, setStreamingStatus] = useState({
+    totalPeers: 0,
+    connectedPeers: 0,
+    hostDevice: false,
+    isStreaming: false
   });
 
   // Devices state  
@@ -133,6 +143,12 @@ export default function Home() {
         return;
       }
       
+      // Handle WebRTC signaling messages
+      if (message.type === 'webrtc-signal') {
+        handleWebRTCSignal(message);
+        return;
+      }
+      
       handleWebSocketMessage(message);
     });
 
@@ -147,6 +163,7 @@ export default function Home() {
     return () => {
       webSocketClient.disconnect();
       timeSyncClient.stop();
+      webRTCClient.cleanup();
       
       // Cleanup audio capture
       if (isCapturing) {
@@ -160,6 +177,45 @@ export default function Home() {
     };
   }, []);
 
+  // Handle WebRTC signaling messages
+  const handleWebRTCSignal = async (message: any) => {
+    const { fromPeer, signalType, offer, answer, candidate } = message;
+    
+    try {
+      switch (signalType) {
+        case 'offer':
+          if (offer) {
+            await webRTCClient.handleOffer(fromPeer, offer);
+          }
+          break;
+        case 'answer':
+          if (answer) {
+            await webRTCClient.handleAnswer(fromPeer, answer);
+          }
+          break;
+        case 'ice-candidate':
+          if (candidate) {
+            await webRTCClient.handleIceCandidate(fromPeer, candidate);
+          }
+          break;
+        default:
+          console.warn('Unknown WebRTC signal type:', signalType);
+      }
+      
+      // Update streaming status
+      const stats = webRTCClient.getConnectionStats();
+      setStreamingStatus(stats);
+      
+    } catch (error) {
+      console.error('Error handling WebRTC signal:', error);
+      toast({
+        title: "Connection Error",
+        description: "Failed to establish peer connection.",
+        variant: "destructive",
+      });
+    }
+  };
+
   const handleWebSocketMessage = (message: any) => {
     switch (message.type) {
       case 'room_created':
@@ -170,11 +226,15 @@ export default function Home() {
         setIsConnected(true);
         setDevices(message.room.devices || []);
         
-        // Initialize time sync when joining room
+        // Initialize time sync and WebRTC when creating room
         const ws = webSocketClient.getWebSocket();
         const deviceId = webSocketClient.getDeviceId();
         if (ws && deviceId) {
           timeSyncClient.initialize(ws, deviceId);
+          
+          // Initialize WebRTC as host device
+          webRTCClient.initialize(ws, deviceId, message.room.code, true);
+          setStreamingStatus(prev => ({ ...prev, hostDevice: true }));
         }
         
         toast({
@@ -188,13 +248,36 @@ export default function Home() {
           setDevices(message.room.devices);
         }
         
-        // Initialize time sync when joining existing room
+        // Initialize time sync and WebRTC when joining existing room
         if (!syncStatus.isActive) {
           const ws = webSocketClient.getWebSocket();
           const deviceId = webSocketClient.getDeviceId();
-          if (ws && deviceId) {
+          if (ws && deviceId && currentRoom) {
             timeSyncClient.initialize(ws, deviceId);
+            
+            // Initialize WebRTC as non-host device
+            webRTCClient.initialize(ws, deviceId, currentRoom.code, false);
+            setStreamingStatus(prev => ({ ...prev, hostDevice: false }));
+            
+            // Handle peer connections for all devices in room
+            message.room.devices.forEach((device: any) => {
+              if (device.id !== deviceId) {
+                webRTCClient.handleNewPeer(device.id, device.id);
+              }
+            });
           }
+        }
+        
+        // Always handle peer lifecycle changes
+        const ws = webSocketClient.getWebSocket();
+        const deviceId = webSocketClient.getDeviceId();
+        if (ws && deviceId && message.room.devices) {
+          // Check for new peers
+          message.room.devices.forEach((device: any) => {
+            if (device.id !== deviceId && !devices.find(d => d.id === device.id)) {
+              webRTCClient.handleNewPeer(device.id, device.id);
+            }
+          });
         }
         break;
       
@@ -363,6 +446,9 @@ export default function Home() {
           setLevelIntervalRef(null);
         }
         
+        // Stop WebRTC streaming
+        setStreamingStatus(prev => ({ ...prev, isStreaming: false }));
+        
         // Notify WebSocket
         if (currentRoom && wsConnected) {
           webSocketClient.send({
@@ -419,6 +505,14 @@ export default function Home() {
         isActive: true
       };
       setCurrentSource(systemSource);
+
+      // Set local stream for WebRTC streaming
+      await webRTCClient.setLocalStream(stream);
+      console.log('Local audio stream set for WebRTC');
+      
+      // Update streaming status
+      const stats = webRTCClient.getConnectionStats();
+      setStreamingStatus({ ...stats, isStreaming: true });
 
       // Notify WebSocket
       if (currentRoom && wsConnected) {
@@ -569,6 +663,16 @@ export default function Home() {
                 networkLatency={syncStatus.networkLatency}
                 accuracy={syncStatus.accuracy}
               />
+              
+              {/* Streaming Status */}
+              {currentRoom && (
+                <StreamingStatus
+                  totalPeers={streamingStatus.totalPeers}
+                  connectedPeers={streamingStatus.connectedPeers}
+                  hostDevice={streamingStatus.hostDevice}
+                  isStreaming={streamingStatus.isStreaming}
+                />
+              )}
             </div>
 
             {/* Right column - Device grid */}

@@ -119,6 +119,15 @@ export const wsMessageSchema = z.discriminatedUnion("type", [
     type: z.literal("heartbeat"),
     deviceId: z.string(),
     timestamp: z.number()
+  }),
+  z.object({
+    type: z.literal("webrtc-signal"),
+    roomCode: z.string(),
+    deviceId: z.string(),
+    targetPeer: z.string().optional(),
+    offer: z.any().optional(),
+    answer: z.any().optional(),
+    candidate: z.any().optional()
   })
 ]);
 

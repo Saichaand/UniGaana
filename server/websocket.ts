@@ -121,6 +121,10 @@ export class SyncCastWebSocketServer {
           client.lastHeartbeat = Date.now();
           break;
         
+        case 'webrtc-signal':
+          await this.handleWebRTCSignal(client, message as any);
+          break;
+        
         default:
           console.warn(`Unhandled message type:`, message);
       }
@@ -326,6 +330,52 @@ export class SyncCastWebSocketServer {
       deviceId: message.deviceId,
       serverTimestamp: performance.now()
     });
+  }
+
+  private async handleWebRTCSignal(client: ClientConnection, message: any) {
+    const { roomCode, targetPeer, offer, answer, candidate } = message;
+    
+    // Determine signal type
+    let signalType: string;
+    let signalData: any;
+    
+    if (offer) {
+      signalType = 'offer';
+      signalData = { offer };
+    } else if (answer) {
+      signalType = 'answer';
+      signalData = { answer };
+    } else if (candidate) {
+      signalType = 'ice-candidate';
+      signalData = { candidate };
+    } else {
+      console.warn('Unknown WebRTC signal type');
+      return;
+    }
+    
+    const signalMessage = {
+      type: 'webrtc-signal',
+      signalType,
+      fromPeer: client.deviceId,
+      roomCode,
+      ...signalData
+    };
+    
+    // Forward WebRTC signaling message to target peer or all peers in room
+    if (targetPeer) {
+      // Send to specific peer
+      for (const [clientId, peerClient] of this.clients) {
+        if (peerClient.roomCode === roomCode && peerClient.deviceId === targetPeer) {
+          this.sendMessage(peerClient.ws, signalMessage);
+          break;
+        }
+      }
+    } else {
+      // Broadcast to all peers in room except sender
+      this.broadcastToRoom(roomCode, signalMessage, client.deviceId);
+    }
+    
+    console.log(`Forwarded WebRTC ${signalType} signal in room ${roomCode} from ${client.deviceId}`);
   }
 
   private handleDisconnection(clientId: string) {
