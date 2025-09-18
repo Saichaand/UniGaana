@@ -269,12 +269,11 @@ export default function Home() {
         }
         
         // Always handle peer lifecycle changes
-        const ws = webSocketClient.getWebSocket();
-        const deviceId = webSocketClient.getDeviceId();
-        if (ws && deviceId && message.room.devices) {
+        if (message.room.devices) {
+          const currentDeviceId = webSocketClient.getDeviceId();
           // Check for new peers
           message.room.devices.forEach((device: any) => {
-            if (device.id !== deviceId && !devices.find(d => d.id === device.id)) {
+            if (device.id !== currentDeviceId && !devices.find(d => d.id === device.id)) {
               webRTCClient.handleNewPeer(device.id, device.id);
             }
           });
