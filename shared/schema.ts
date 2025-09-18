@@ -91,6 +91,31 @@ export const wsMessageSchema = z.discriminatedUnion("type", [
     timestamp: z.number()
   }),
   z.object({
+    type: z.literal("time_request"),
+    id: z.string(),
+    deviceId: z.string(),
+    clientTimestamp: z.number()
+  }),
+  z.object({
+    type: z.literal("time_response"),
+    id: z.string(),
+    deviceId: z.string(),
+    clientTimestamp: z.number(),
+    serverTimestamp: z.number()
+  }),
+  z.object({
+    type: z.literal("sync_ping"),
+    id: z.string(),
+    deviceId: z.string(),
+    clientTimestamp: z.number()
+  }),
+  z.object({
+    type: z.literal("sync_pong"),
+    id: z.string(),
+    deviceId: z.string(),
+    serverTimestamp: z.number()
+  }),
+  z.object({
     type: z.literal("heartbeat"),
     deviceId: z.string(),
     timestamp: z.number()

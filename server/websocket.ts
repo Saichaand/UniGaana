@@ -108,6 +108,14 @@ export class SyncCastWebSocketServer {
         case 'sync_time':
           await this.handleSyncTime(client, message);
           break;
+          
+        case 'time_request':
+          await this.handleTimeRequest(client, message);
+          break;
+        
+        case 'sync_ping':
+          await this.handleSyncPing(client, message);
+          break;
         
         case 'heartbeat':
           client.lastHeartbeat = Date.now();
@@ -297,6 +305,27 @@ export class SyncCastWebSocketServer {
       timestamp: serverTime,
       hostDeviceId: client.deviceId
     }, client.deviceId);
+  }
+
+  private async handleTimeRequest(client: ClientConnection, message: WSMessage & { type: 'time_request' }) {
+    const serverTimestamp = performance.now();
+    
+    this.sendMessage(client.ws, {
+      type: 'time_response',
+      clientTimestamp: message.clientTimestamp,
+      serverTimestamp,
+      id: message.id,
+      deviceId: message.deviceId
+    });
+  }
+
+  private async handleSyncPing(client: ClientConnection, message: WSMessage & { type: 'sync_ping' }) {
+    this.sendMessage(client.ws, {
+      type: 'sync_pong',
+      id: message.id,
+      deviceId: message.deviceId,
+      serverTimestamp: performance.now()
+    });
   }
 
   private handleDisconnection(clientId: string) {

@@ -5,9 +5,11 @@ import RoomHeader from "@/components/RoomHeader";
 import AudioControls from "@/components/AudioControls";
 import DeviceGrid from "@/components/DeviceGrid";
 import AudioVisualizer from "@/components/AudioVisualizer";
+import SyncStatus from "@/components/SyncStatus";
 import type { Device } from "@/components/DeviceGrid";
 import { webSocketClient } from "@/lib/websocket";
 import { audioCapture } from "@/lib/audioCapture";
+import { timeSyncClient } from "@/lib/timeSync";
 import { useToast } from "@/hooks/use-toast";
 
 interface AudioSource {
@@ -34,6 +36,17 @@ export default function Home() {
   const [audioLevel, setAudioLevel] = useState(0);
   const [analyserNode, setAnalyserNode] = useState<AnalyserNode | null>(null);
   const [levelIntervalRef, setLevelIntervalRef] = useState<NodeJS.Timeout | null>(null);
+  const [syncStatus, setSyncStatus] = useState<{
+    isActive: boolean;
+    clockOffset: number;
+    networkLatency: number;
+    accuracy: 'high' | 'medium' | 'low' | 'unknown';
+  }>({
+    isActive: false,
+    clockOffset: 0,
+    networkLatency: 0,
+    accuracy: 'unknown'
+  });
 
   // Devices state  
   const [devices, setDevices] = useState<Device[]>([
@@ -114,13 +127,26 @@ export default function Home() {
     });
 
     webSocketClient.onMessage((message) => {
+      // Handle time sync messages
+      if (message.type === 'time_response' || message.type === 'sync_pong') {
+        timeSyncClient.handleSyncMessage(message);
+        return;
+      }
+      
       handleWebSocketMessage(message);
     });
+
+    // Set up time sync callbacks
+    timeSyncClient.onSyncUpdate = (status) => {
+      setSyncStatus(status);
+      console.log(`Time sync status: offset=${status.clockOffset.toFixed(2)}ms, latency=${status.networkLatency.toFixed(2)}ms, accuracy=${status.accuracy}`);
+    };
 
     connectWebSocket();
 
     return () => {
       webSocketClient.disconnect();
+      timeSyncClient.stop();
       
       // Cleanup audio capture
       if (isCapturing) {
@@ -143,6 +169,14 @@ export default function Home() {
         });
         setIsConnected(true);
         setDevices(message.room.devices || []);
+        
+        // Initialize time sync when joining room
+        const ws = webSocketClient.getWebSocket();
+        const deviceId = webSocketClient.getDeviceId();
+        if (ws && deviceId) {
+          timeSyncClient.initialize(ws, deviceId);
+        }
+        
         toast({
           title: "Room Created",
           description: `Room ${message.room.code} created successfully.`,
@@ -152,6 +186,15 @@ export default function Home() {
       case 'room_updated':
         if (message.room.devices) {
           setDevices(message.room.devices);
+        }
+        
+        // Initialize time sync when joining existing room
+        if (!syncStatus.isActive) {
+          const ws = webSocketClient.getWebSocket();
+          const deviceId = webSocketClient.getDeviceId();
+          if (ws && deviceId) {
+            timeSyncClient.initialize(ws, deviceId);
+          }
         }
         break;
       
@@ -518,6 +561,14 @@ export default function Home() {
                   audioLevel={audioLevel}
                 />
               )}
+              
+              {/* Time Sync Status */}
+              <SyncStatus
+                isActive={syncStatus.isActive}
+                clockOffset={syncStatus.clockOffset}
+                networkLatency={syncStatus.networkLatency}
+                accuracy={syncStatus.accuracy}
+              />
             </div>
 
             {/* Right column - Device grid */}
