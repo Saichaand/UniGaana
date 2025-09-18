@@ -4,8 +4,10 @@ import RoomJoin from "@/components/RoomJoin";
 import RoomHeader from "@/components/RoomHeader";
 import AudioControls from "@/components/AudioControls";
 import DeviceGrid from "@/components/DeviceGrid";
+import AudioVisualizer from "@/components/AudioVisualizer";
 import type { Device } from "@/components/DeviceGrid";
 import { webSocketClient } from "@/lib/websocket";
+import { audioCapture } from "@/lib/audioCapture";
 import { useToast } from "@/hooks/use-toast";
 
 interface AudioSource {
@@ -28,6 +30,10 @@ export default function Home() {
   const [masterVolume, setMasterVolume] = useState(75);
   const [currentSource, setCurrentSource] = useState<AudioSource | null>(null);
   const [syncLatency, setSyncLatency] = useState(12);
+  const [isCapturing, setIsCapturing] = useState(false);
+  const [audioLevel, setAudioLevel] = useState(0);
+  const [analyserNode, setAnalyserNode] = useState<AnalyserNode | null>(null);
+  const [levelIntervalRef, setLevelIntervalRef] = useState<NodeJS.Timeout | null>(null);
 
   // Devices state  
   const [devices, setDevices] = useState<Device[]>([
@@ -115,6 +121,16 @@ export default function Home() {
 
     return () => {
       webSocketClient.disconnect();
+      
+      // Cleanup audio capture
+      if (isCapturing) {
+        audioCapture.stopCapture();
+      }
+      
+      // Clear audio level interval
+      if (levelIntervalRef) {
+        clearInterval(levelIntervalRef);
+      }
     };
   }, []);
 
@@ -161,6 +177,20 @@ export default function Home() {
             ? { ...device, isMuted: message.isMuted }
             : device
         ));
+        break;
+      
+      case 'audio_stream_started':
+        toast({
+          title: "Audio Stream Started",
+          description: `Audio streaming started by ${message.hostDeviceId}`,
+        });
+        break;
+      
+      case 'audio_stream_stopped':
+        toast({
+          title: "Audio Stream Stopped", 
+          description: `Audio streaming stopped by ${message.hostDeviceId}`,
+        });
         break;
       
       case 'error':
@@ -274,17 +304,109 @@ export default function Home() {
     console.log(`Selected audio source: ${source.name}`);
   };
 
-  const handleStartCapture = () => {
-    // In real app, this would initiate screen sharing for system audio capture
-    console.log("Starting system audio capture - would request screen share permission");
-    
-    // Simulate adding a system audio source
-    const systemSource: AudioSource = {
-      name: "System Audio",
-      type: "system",
-      isActive: true
-    };
-    setCurrentSource(systemSource);
+  const handleStartCapture = async () => {
+    try {
+      if (isCapturing) {
+        // Stop capture
+        audioCapture.stopCapture();
+        setIsCapturing(false);
+        setCurrentSource(null);
+        setAnalyserNode(null);
+        setAudioLevel(0);
+        
+        // Clear audio level interval
+        if (levelIntervalRef) {
+          clearInterval(levelIntervalRef);
+          setLevelIntervalRef(null);
+        }
+        
+        // Notify WebSocket
+        if (currentRoom && wsConnected) {
+          webSocketClient.send({
+            type: 'audio_stop',
+            roomCode: currentRoom.code,
+            deviceId: webSocketClient.getDeviceId() || ''
+          });
+        }
+        
+        toast({
+          title: "Audio Capture Stopped",
+          description: "System audio capture has been stopped.",
+        });
+        
+        console.log("System audio capture stopped");
+        return;
+      }
+
+      // Check browser support
+      const capabilities = (audioCapture.constructor as any).getBrowserCapabilities();
+      if (!capabilities.supportsSystemAudio) {
+        toast({
+          title: "Browser Not Supported",
+          description: `${capabilities.browser} doesn't support system audio capture. Please use Chrome, Edge, or Firefox.`,
+          variant: "destructive",
+        });
+        return;
+      }
+
+      // Start system audio capture
+      const stream = await audioCapture.startSystemCapture();
+      setIsCapturing(true);
+      
+      // Get analyser node for visualization
+      const analyser = audioCapture.getAnalyserNode();
+      setAnalyserNode(analyser);
+      
+      // Set up audio level monitoring
+      const levelInterval = setInterval(() => {
+        if (audioCapture.isCapturing()) {
+          const level = audioCapture.getAudioLevel();
+          setAudioLevel(level);
+        } else {
+          clearInterval(levelInterval);
+          setLevelIntervalRef(null);
+        }
+      }, 100);
+      setLevelIntervalRef(levelInterval);
+
+      // Set current audio source
+      const systemSource: AudioSource = {
+        name: "System Audio",
+        type: "system", 
+        isActive: true
+      };
+      setCurrentSource(systemSource);
+
+      // Notify WebSocket
+      if (currentRoom && wsConnected) {
+        webSocketClient.send({
+          type: 'audio_start',
+          roomCode: currentRoom.code,
+          deviceId: webSocketClient.getDeviceId() || '',
+          source: {
+            name: systemSource.name,
+            type: systemSource.type
+          }
+        });
+      }
+
+      toast({
+        title: "Audio Capture Started",
+        description: "System audio is now being captured and can be synchronized.",
+      });
+
+      console.log("System audio capture started successfully");
+
+    } catch (error: any) {
+      console.error("Failed to start system audio capture:", error);
+      setIsCapturing(false);
+      
+      toast({
+        title: "Audio Capture Failed",
+        description: error.message || "Failed to start system audio capture.",
+        variant: "destructive",
+      });
+    }
   };
 
   // Device handlers
@@ -371,7 +493,7 @@ export default function Home() {
           {/* Two-column layout on larger screens */}
           <div className="grid gap-8 lg:grid-cols-2">
             {/* Left column - Audio controls */}
-            <div>
+            <div className="space-y-6">
               <AudioControls
                 isPlaying={isPlaying}
                 isPaused={isPaused}
@@ -387,6 +509,15 @@ export default function Home() {
                 onSourceSelect={handleSourceSelect}
                 onStartCapture={handleStartCapture}
               />
+              
+              {/* Audio Visualizer */}
+              {(isCapturing || currentSource) && (
+                <AudioVisualizer
+                  analyserNode={analyserNode}
+                  isActive={isCapturing}
+                  audioLevel={audioLevel}
+                />
+              )}
             </div>
 
             {/* Right column - Device grid */}

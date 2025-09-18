@@ -99,13 +99,13 @@ export default function AudioControls({
           )}
 
           <Button
-            onClick={handleCaptureToggle}
-            variant={isCapturing ? "destructive" : "default"}
+            onClick={onStartCapture}
+            variant={currentSource?.type === "system" ? "destructive" : "default"}
             className="w-full"
             data-testid="button-capture-audio"
           >
             <MonitorSpeaker className="h-4 w-4 mr-2" />
-            {isCapturing ? "Stop System Audio" : "Capture System Audio"}
+            {currentSource?.type === "system" ? "Stop System Audio" : "Capture System Audio"}
           </Button>
 
           {availableSources.length > 0 && (
