@@ -1,10 +1,12 @@
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { ThemeProvider } from "@/components/ThemeProvider";
 import RoomJoin from "@/components/RoomJoin";
 import RoomHeader from "@/components/RoomHeader";
 import AudioControls from "@/components/AudioControls";
 import DeviceGrid from "@/components/DeviceGrid";
 import type { Device } from "@/components/DeviceGrid";
+import { webSocketClient } from "@/lib/websocket";
+import { useToast } from "@/hooks/use-toast";
 
 interface AudioSource {
   name: string;
@@ -13,9 +15,12 @@ interface AudioSource {
 }
 
 export default function Home() {
+  const { toast } = useToast();
+  
   // Room state
   const [currentRoom, setCurrentRoom] = useState<{ code: string; name: string } | null>(null);
   const [isConnected, setIsConnected] = useState(false);
+  const [wsConnected, setWsConnected] = useState(false);
 
   // Audio state
   const [isPlaying, setIsPlaying] = useState(false);
@@ -67,23 +72,174 @@ export default function Home() {
     { name: "System Microphone", type: "microphone", isActive: false },
   ];
 
+  // WebSocket connection setup
+  useEffect(() => {
+    const connectWebSocket = async () => {
+      try {
+        await webSocketClient.connect();
+        setWsConnected(true);
+      } catch (error) {
+        console.error('Failed to connect to WebSocket:', error);
+        toast({
+          title: "Connection Error",
+          description: "Failed to connect to server. Please try again.",
+          variant: "destructive",
+        });
+      }
+    };
+
+    // WebSocket event handlers
+    webSocketClient.onConnect(() => {
+      setWsConnected(true);
+      toast({
+        title: "Connected",
+        description: "Successfully connected to SyncCast server.",
+      });
+    });
+
+    webSocketClient.onDisconnect(() => {
+      setWsConnected(false);
+      setIsConnected(false);
+      toast({
+        title: "Disconnected",
+        description: "Lost connection to server. Attempting to reconnect...",
+        variant: "destructive",
+      });
+    });
+
+    webSocketClient.onMessage((message) => {
+      handleWebSocketMessage(message);
+    });
+
+    connectWebSocket();
+
+    return () => {
+      webSocketClient.disconnect();
+    };
+  }, []);
+
+  const handleWebSocketMessage = (message: any) => {
+    switch (message.type) {
+      case 'room_created':
+        setCurrentRoom({
+          code: message.room.code,
+          name: message.room.name
+        });
+        setIsConnected(true);
+        setDevices(message.room.devices || []);
+        toast({
+          title: "Room Created",
+          description: `Room ${message.room.code} created successfully.`,
+        });
+        break;
+      
+      case 'room_updated':
+        if (message.room.devices) {
+          setDevices(message.room.devices);
+        }
+        break;
+      
+      case 'device_moved':
+        setDevices(prev => prev.map(device => 
+          device.id === message.deviceId 
+            ? { ...device, position: message.position }
+            : device
+        ));
+        break;
+      
+      case 'device_volume_changed':
+        setDevices(prev => prev.map(device => 
+          device.id === message.deviceId 
+            ? { ...device, volume: message.volume }
+            : device
+        ));
+        break;
+      
+      case 'device_mute_changed':
+        setDevices(prev => prev.map(device => 
+          device.id === message.deviceId 
+            ? { ...device, isMuted: message.isMuted }
+            : device
+        ));
+        break;
+      
+      case 'error':
+        toast({
+          title: "Error",
+          description: message.message,
+          variant: "destructive",
+        });
+        break;
+      
+      default:
+        console.log('Unhandled WebSocket message:', message);
+    }
+  };
+
   // Room handlers
   const handleCreateRoom = (roomName: string) => {
-    const roomCode = Math.random().toString(36).substring(2, 8).toUpperCase();
-    setCurrentRoom({ code: roomCode, name: roomName });
-    setIsConnected(true);
-    setSyncLatency(8 + Math.floor(Math.random() * 10)); // Simulate better latency
-    console.log(`Created room: ${roomName} with code: ${roomCode}`);
+    if (!wsConnected) {
+      toast({
+        title: "Not Connected",
+        description: "Please wait for connection to server.",
+        variant: "destructive",
+      });
+      return;
+    }
+
+    const deviceName = `${navigator.platform} Device`;
+    const deviceType = /Mobile|Android|iPhone|iPad/.test(navigator.userAgent) 
+      ? "mobile" 
+      : "desktop";
+
+    webSocketClient.send({
+      type: 'create_room',
+      roomName,
+      device: {
+        name: deviceName,
+        type: deviceType as any
+      }
+    });
+    
+    console.log(`Creating room: ${roomName}`);
   };
 
   const handleJoinRoom = (roomCode: string) => {
-    setCurrentRoom({ code: roomCode, name: `Room ${roomCode}` });
-    setIsConnected(true);
-    setSyncLatency(15 + Math.floor(Math.random() * 15)); // Simulate varied latency
-    console.log(`Joined room: ${roomCode}`);
+    if (!wsConnected) {
+      toast({
+        title: "Not Connected",
+        description: "Please wait for connection to server.",
+        variant: "destructive",
+      });
+      return;
+    }
+
+    const deviceName = `${navigator.platform} Device`;
+    const deviceType = /Mobile|Android|iPhone|iPad/.test(navigator.userAgent) 
+      ? "mobile" 
+      : "desktop";
+
+    webSocketClient.send({
+      type: 'join_room',
+      roomCode,
+      device: {
+        name: deviceName,
+        type: deviceType as any
+      }
+    });
+    
+    console.log(`Joining room: ${roomCode}`);
   };
 
   const handleLeaveRoom = () => {
+    if (currentRoom && wsConnected) {
+      webSocketClient.send({
+        type: 'leave_room',
+        roomCode: currentRoom.code,
+        deviceId: webSocketClient.getDeviceId() || ''
+      });
+    }
+    
     setCurrentRoom(null);
     setIsConnected(false);
     setIsPlaying(false);
@@ -133,6 +289,16 @@ export default function Home() {
 
   // Device handlers
   const handleDeviceMove = (deviceId: string, position: { x: number; y: number }) => {
+    if (currentRoom && wsConnected) {
+      webSocketClient.send({
+        type: 'device_move',
+        roomCode: currentRoom.code,
+        deviceId,
+        position
+      });
+    }
+    
+    // Update local state optimistically
     setDevices(prev => prev.map(device => 
       device.id === deviceId ? { ...device, position } : device
     ));
@@ -140,12 +306,31 @@ export default function Home() {
   };
 
   const handleVolumeChange = (deviceId: string, volume: number) => {
+    if (currentRoom && wsConnected) {
+      webSocketClient.send({
+        type: 'volume_change',
+        roomCode: currentRoom.code,
+        deviceId,
+        volume
+      });
+    }
+    
+    // Update local state optimistically
     setDevices(prev => prev.map(device => 
       device.id === deviceId ? { ...device, volume } : device
     ));
   };
 
   const handleMuteToggle = (deviceId: string) => {
+    if (currentRoom && wsConnected) {
+      webSocketClient.send({
+        type: 'mute_toggle',
+        roomCode: currentRoom.code,
+        deviceId
+      });
+    }
+    
+    // Update local state optimistically
     setDevices(prev => prev.map(device => 
       device.id === deviceId ? { ...device, isMuted: !device.isMuted } : device
     ));
@@ -158,7 +343,7 @@ export default function Home() {
         <RoomJoin
           onCreateRoom={handleCreateRoom}
           onJoinRoom={handleJoinRoom}
-          isConnected={isConnected}
+          isConnected={wsConnected}
         />
       </ThemeProvider>
     );
