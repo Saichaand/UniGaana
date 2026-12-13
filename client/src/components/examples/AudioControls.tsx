@@ -1,34 +1,25 @@
-import { useState } from 'react';
-import AudioControls from '../AudioControls';
-
-interface AudioSource {
-  name: string;
-  type: "system" | "application" | "microphone";
-  isActive: boolean;
-}
+import { useState } from "react";
+import type { AudioSource } from "@shared/schema";
+import AudioControls from "../AudioControls";
 
 export default function AudioControlsExample() {
   const [isPlaying, setIsPlaying] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
+  const [isCapturing, setIsCapturing] = useState(false);
   const [masterVolume, setMasterVolume] = useState(75);
   const [currentSource, setCurrentSource] = useState<AudioSource | null>(null);
-
-  // Mock data
-  const availableSources: AudioSource[] = [
-    { name: "Spotify", type: "application", isActive: true },
-    { name: "Chrome Browser", type: "application", isActive: false },
-    { name: "System Microphone", type: "microphone", isActive: false },
-  ];
 
   return (
     <AudioControls
       isPlaying={isPlaying}
       isPaused={isPaused}
+      isCapturing={isCapturing}
       masterVolume={masterVolume}
       syncLatency={12}
       connectedDevices={3}
       currentSource={currentSource}
-      availableSources={availableSources}
+      audioOutputSuspended={false}
+      receivingRemoteAudio={false}
       onPlay={() => {
         setIsPlaying(true);
         setIsPaused(false);
@@ -40,10 +31,30 @@ export default function AudioControlsExample() {
       onStop={() => {
         setIsPlaying(false);
         setIsPaused(false);
+        setIsCapturing(false);
       }}
       onVolumeChange={setMasterVolume}
-      onSourceSelect={(source) => setCurrentSource(source)}
-      onStartCapture={() => console.log('Starting capture')}
+      onStartSystemCapture={() => {
+        setIsCapturing(true);
+        setCurrentSource({ name: "System Audio", type: "system", isActive: true });
+      }}
+      onStartMicCapture={() => {
+        setIsCapturing(true);
+        setCurrentSource({ name: "Microphone", type: "microphone", isActive: true });
+      }}
+      onStartFileCapture={(file) => {
+        setIsCapturing(true);
+        setCurrentSource({ name: file.name, type: "file", isActive: true });
+      }}
+      onStartTestTone={() => {
+        setIsCapturing(true);
+        setCurrentSource({ name: "Sync Test Beat", type: "tone", isActive: true });
+      }}
+      onStopCapture={() => {
+        setIsCapturing(false);
+        setCurrentSource(null);
+      }}
+      onEnableAudioOutput={() => {}}
     />
   );
 }

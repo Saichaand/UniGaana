@@ -13,6 +13,7 @@ export default function RoomHeaderExample() {
       syncLatency={12}
       onLeaveRoom={() => console.log('Leave room')}
       onToggleTheme={() => setIsDarkMode(!isDarkMode)}
+      onOpenConnectModal={() => console.log('Open connect modal')}
       isDarkMode={isDarkMode}
     />
   );

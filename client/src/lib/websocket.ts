@@ -1,115 +1,161 @@
-import type { WSMessage } from '@shared/schema';
+import type { WSMessage } from "@shared/schema";
 
 export interface WebSocketClient {
   connect: () => Promise<void>;
   disconnect: () => void;
   send: (message: WSMessage) => void;
-  onMessage: (callback: (message: any) => void) => void;
-  onConnect: (callback: () => void) => void;
-  onDisconnect: (callback: () => void) => void;
-  onError: (callback: (error: Event) => void) => void;
+  onMessage: (callback: (message: any) => void) => () => void;
+  onConnect: (callback: () => void) => () => void;
+  onDisconnect: (callback: () => void) => () => void;
+  onError: (callback: (error: Event) => void) => () => void;
   isConnected: () => boolean;
+  getWebSocket: () => WebSocket | null;
 }
 
 class SyncCastWebSocket implements WebSocketClient {
   private ws: WebSocket | null = null;
-  private messageHandlers: ((message: any) => void)[] = [];
-  private connectHandlers: (() => void)[] = [];
-  private disconnectHandlers: (() => void)[] = [];
-  private errorHandlers: ((error: Event) => void)[] = [];
-  private reconnectTimer: NodeJS.Timeout | null = null;
-  private heartbeatTimer: NodeJS.Timeout | null = null;
+  private connectPromise: Promise<void> | null = null;
+  private messageHandlers: Set<(message: any) => void> = new Set();
+  private connectHandlers: Set<() => void> = new Set();
+  private disconnectHandlers: Set<() => void> = new Set();
+  private errorHandlers: Set<(error: Event) => void> = new Set();
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private deviceId: string | null = null;
+  private manualDisconnect = false;
+  private reconnectAttempt = 0;
 
   async connect(): Promise<void> {
-    return new Promise((resolve, reject) => {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      return Promise.resolve();
+    }
+    if (this.connectPromise) {
+      return this.connectPromise;
+    }
+
+    this.manualDisconnect = false;
+
+    this.connectPromise = new Promise((resolve, reject) => {
       try {
         const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
         const wsUrl = `${protocol}//${window.location.host}/ws`;
-        
-        this.ws = new WebSocket(wsUrl);
 
-        this.ws.onopen = () => {
-          console.log('Connected to SyncCast server');
+        const socket = new WebSocket(wsUrl);
+        this.ws = socket;
+
+        socket.onopen = () => {
+          console.log("Connected to SyncCast server");
+          this.reconnectAttempt = 0;
+          this.connectPromise = null;
           this.startHeartbeat();
-          this.connectHandlers.forEach(handler => handler());
+          this.connectHandlers.forEach((handler) => handler());
           resolve();
         };
 
-        this.ws.onmessage = (event) => {
+        socket.onmessage = (event) => {
           try {
             const message = JSON.parse(event.data);
-            
-            // Handle connection establishment
-            if (message.type === 'connection_established') {
+
+            if (message.type === "connection_established") {
               this.deviceId = message.deviceId;
               console.log(`Device ID assigned: ${this.deviceId}`);
             }
-            
-            this.messageHandlers.forEach(handler => handler(message));
+
+            this.messageHandlers.forEach((handler) => handler(message));
           } catch (error) {
-            console.error('Failed to parse WebSocket message:', error);
+            console.error("Failed to parse WebSocket message:", error);
           }
         };
 
-        this.ws.onclose = () => {
-          console.log('Disconnected from SyncCast server');
+        socket.onclose = () => {
+          console.log("Disconnected from SyncCast server");
+          this.connectPromise = null;
           this.stopHeartbeat();
-          this.disconnectHandlers.forEach(handler => handler());
-          this.scheduleReconnect();
+          if (this.ws === socket) {
+            this.ws = null;
+          }
+          this.disconnectHandlers.forEach((handler) => handler());
+          if (!this.manualDisconnect) {
+            this.scheduleReconnect();
+          }
         };
 
-        this.ws.onerror = (error) => {
-          console.error('WebSocket error:', error);
-          this.errorHandlers.forEach(handler => handler(error));
+        socket.onerror = (error) => {
+          console.error("WebSocket error:", error);
+          this.connectPromise = null;
+          this.errorHandlers.forEach((handler) => handler(error));
           reject(error);
         };
       } catch (error) {
+        this.connectPromise = null;
         reject(error);
       }
     });
+
+    return this.connectPromise;
   }
 
   disconnect(): void {
+    this.manualDisconnect = true;
+    this.connectPromise = null;
+
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    
+
     this.stopHeartbeat();
-    
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.close();
+
+    if (this.ws) {
+      if (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING) {
+        this.ws.close();
+      }
+      this.ws = null;
     }
-    this.ws = null;
   }
 
   send(message: WSMessage): void {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify(message));
     } else {
-      console.warn('WebSocket not connected, message not sent:', message);
+      console.warn("WebSocket not connected, message not sent:", message);
     }
   }
 
-  onMessage(callback: (message: any) => void): void {
-    this.messageHandlers.push(callback);
+  onMessage(callback: (message: any) => void): () => void {
+    this.messageHandlers.add(callback);
+    return () => {
+      this.messageHandlers.delete(callback);
+    };
   }
 
-  onConnect(callback: () => void): void {
-    this.connectHandlers.push(callback);
+  onConnect(callback: () => void): () => void {
+    this.connectHandlers.add(callback);
+    return () => {
+      this.connectHandlers.delete(callback);
+    };
   }
 
-  onDisconnect(callback: () => void): void {
-    this.disconnectHandlers.push(callback);
+  onDisconnect(callback: () => void): () => void {
+    this.disconnectHandlers.add(callback);
+    return () => {
+      this.disconnectHandlers.delete(callback);
+    };
   }
 
-  onError(callback: (error: Event) => void): void {
-    this.errorHandlers.push(callback);
+  onError(callback: (error: Event) => void): () => void {
+    this.errorHandlers.add(callback);
+    return () => {
+      this.errorHandlers.delete(callback);
+    };
   }
 
   isConnected(): boolean {
     return this.ws?.readyState === WebSocket.OPEN;
+  }
+
+  getWebSocket(): WebSocket | null {
+    return this.ws;
   }
 
   getDeviceId(): string | null {
@@ -118,16 +164,16 @@ class SyncCastWebSocket implements WebSocketClient {
 
   private startHeartbeat(): void {
     this.stopHeartbeat();
-    
+
     this.heartbeatTimer = setInterval(() => {
-      if (this.deviceId) {
+      if (this.deviceId && this.isConnected()) {
         this.send({
-          type: 'heartbeat',
+          type: "heartbeat",
           deviceId: this.deviceId,
-          timestamp: Date.now()
+          timestamp: Date.now(),
         });
       }
-    }, 30000); // Send heartbeat every 30 seconds
+    }, 25000);
   }
 
   private stopHeartbeat(): void {
@@ -138,18 +184,21 @@ class SyncCastWebSocket implements WebSocketClient {
   }
 
   private scheduleReconnect(): void {
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
+    if (this.reconnectTimer || this.manualDisconnect) {
+      return;
     }
-    
-    // Exponential backoff for reconnection
-    const delay = Math.min(1000 * Math.pow(2, Math.random()), 30000);
-    
+
+    this.reconnectAttempt += 1;
+    const delay = Math.min(1000 * Math.pow(1.6, this.reconnectAttempt - 1), 15000);
+
     this.reconnectTimer = setTimeout(() => {
-      console.log('Attempting to reconnect...');
-      this.connect().catch(error => {
-        console.error('Reconnection failed:', error);
-      });
+      this.reconnectTimer = null;
+      if (!this.manualDisconnect) {
+        console.log("Attempting to reconnect...");
+        this.connect().catch((error) => {
+          console.error("Reconnection failed:", error);
+        });
+      }
     }, delay);
   }
 }

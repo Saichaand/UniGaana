@@ -8,17 +8,18 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { 
-  Copy, 
-  Users, 
-  Settings, 
-  LogOut, 
-  Monitor,
+import {
+  Copy,
+  Users,
+  Settings,
+  LogOut,
+  QrCode,
   Sun,
   Moon,
   Volume2,
   Wifi,
-  WifiOff 
+  WifiOff,
+  Check,
 } from "lucide-react";
 
 interface RoomHeaderProps {
@@ -29,6 +30,7 @@ interface RoomHeaderProps {
   syncLatency: number;
   onLeaveRoom: () => void;
   onToggleTheme: () => void;
+  onOpenConnectModal: () => void;
   isDarkMode: boolean;
 }
 
@@ -40,37 +42,39 @@ export default function RoomHeader({
   syncLatency,
   onLeaveRoom,
   onToggleTheme,
-  isDarkMode
+  onOpenConnectModal,
+  isDarkMode,
 }: RoomHeaderProps) {
   const [copied, setCopied] = useState(false);
 
   const copyRoomCode = async () => {
-    await navigator.clipboard.writeText(roomCode);
-    setCopied(true);
-    console.log(`Copied room code: ${roomCode}`);
-    setTimeout(() => setCopied(false), 2000);
+    try {
+      await navigator.clipboard.writeText(roomCode);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch {}
   };
 
   const getConnectionStatus = () => {
     if (!isConnected) return { status: "Disconnected", color: "destructive" };
     if (syncLatency <= 15) return { status: "Excellent", color: "default" };
-    if (syncLatency <= 30) return { status: "Good", color: "secondary" };
-    return { status: "Poor", color: "destructive" };
+    if (syncLatency <= 45) return { status: "Good", color: "secondary" };
+    return { status: "High Latency", color: "destructive" };
   };
 
   const connectionStatus = getConnectionStatus();
 
   return (
-    <Card className="border-b rounded-none">
+    <Card className="border-b rounded-none sticky top-0 z-30 bg-card/95 backdrop-blur">
       <CardContent className="p-4">
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-3">
           {/* Left side - Room info */}
-          <div className="flex items-center space-x-4">
-            <div className="flex items-center space-x-2">
-              <Volume2 className="h-6 w-6 text-primary" />
-              <div>
-                <h1 className="font-mono font-bold text-xl">SyncCast</h1>
-                <p className="text-sm text-muted-foreground">{roomName}</p>
+          <div className="flex items-center space-x-3 min-w-0">
+            <div className="flex items-center space-x-2 min-w-0">
+              <Volume2 className="h-6 w-6 text-primary shrink-0" />
+              <div className="min-w-0">
+                <h1 className="font-mono font-bold text-xl leading-tight">SyncCast</h1>
+                <p className="text-xs text-muted-foreground truncate">{roomName}</p>
               </div>
             </div>
 
@@ -82,25 +86,34 @@ export default function RoomHeader({
                 className="font-mono"
                 data-testid="button-copy-room-code"
               >
-                <Copy className="h-3 w-3 mr-2" />
+                {copied ? (
+                  <Check className="h-3.5 w-3.5 mr-1.5 text-primary" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5 mr-1.5" />
+                )}
                 {copied ? "Copied!" : roomCode}
               </Button>
             </div>
           </div>
 
           {/* Right side - Status and controls */}
-          <div className="flex items-center space-x-3">
+          <div className="flex items-center space-x-2 sm:space-x-3">
+            <Button
+              size="sm"
+              onClick={onOpenConnectModal}
+              data-testid="button-invite-devices"
+            >
+              <QrCode className="h-4 w-4 sm:mr-2" />
+              <span className="hidden sm:inline">Connect Devices</span>
+            </Button>
+
             {/* Connection Status */}
             <div className="hidden sm:flex items-center space-x-2">
-              <Badge 
+              <Badge
                 variant={connectionStatus.color as any}
                 className="flex items-center space-x-1"
               >
-                {isConnected ? (
-                  <Wifi className="h-3 w-3" />
-                ) : (
-                  <WifiOff className="h-3 w-3" />
-                )}
+                {isConnected ? <Wifi className="h-3 w-3" /> : <WifiOff className="h-3 w-3" />}
                 <span>{connectionStatus.status}</span>
               </Badge>
 
@@ -111,7 +124,7 @@ export default function RoomHeader({
 
               {isConnected && (
                 <Badge variant="outline" className="font-mono text-xs">
-                  {syncLatency}ms
+                  {Math.round(syncLatency)}ms
                 </Badge>
               )}
             </div>
@@ -123,12 +136,17 @@ export default function RoomHeader({
                   <Settings className="h-4 w-4" />
                 </Button>
               </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="w-48">
+              <DropdownMenuContent align="end" className="w-52">
                 <DropdownMenuItem onClick={copyRoomCode} className="md:hidden">
                   <Copy className="h-4 w-4 mr-2" />
-                  Copy Room Code
+                  Copy Room Code ({roomCode})
                 </DropdownMenuItem>
-                
+
+                <DropdownMenuItem onClick={onOpenConnectModal}>
+                  <QrCode className="h-4 w-4 mr-2" />
+                  Connect / Invite Devices
+                </DropdownMenuItem>
+
                 <DropdownMenuItem onClick={onToggleTheme}>
                   {isDarkMode ? (
                     <>
@@ -143,14 +161,10 @@ export default function RoomHeader({
                   )}
                 </DropdownMenuItem>
 
-                <DropdownMenuItem onClick={() => console.log("Room settings")}>
-                  <Monitor className="h-4 w-4 mr-2" />
-                  Room Settings
-                </DropdownMenuItem>
-
-                <DropdownMenuItem 
+                <DropdownMenuItem
                   onClick={onLeaveRoom}
                   className="text-destructive focus:text-destructive"
+                  data-testid="menu-leave-room"
                 >
                   <LogOut className="h-4 w-4 mr-2" />
                   Leave Room
@@ -163,27 +177,25 @@ export default function RoomHeader({
         {/* Mobile status row */}
         <div className="flex sm:hidden items-center justify-between mt-3 pt-3 border-t">
           <div className="flex items-center space-x-2">
-            <Badge 
+            <Badge
               variant={connectionStatus.color as any}
               className="flex items-center space-x-1 text-xs"
             >
-              {isConnected ? (
-                <Wifi className="h-3 w-3" />
-              ) : (
-                <WifiOff className="h-3 w-3" />
-              )}
+              {isConnected ? <Wifi className="h-3 w-3" /> : <WifiOff className="h-3 w-3" />}
               <span>{connectionStatus.status}</span>
             </Badge>
 
             <Badge variant="secondary" className="flex items-center space-x-1 text-xs">
               <Users className="h-3 w-3" />
-              <span>{connectedDevices} device{connectedDevices !== 1 ? 's' : ''}</span>
+              <span>
+                {connectedDevices} device{connectedDevices !== 1 ? "s" : ""}
+              </span>
             </Badge>
           </div>
 
           {isConnected && (
             <Badge variant="outline" className="font-mono text-xs">
-              {syncLatency}ms latency
+              {Math.round(syncLatency)}ms
             </Badge>
           )}
         </div>

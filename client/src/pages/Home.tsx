@@ -1,546 +1,741 @@
-import { useState, useEffect } from "react";
-import { ThemeProvider } from "@/components/ThemeProvider";
+import { useState, useEffect, useRef, useCallback } from "react";
+import { useTheme } from "@/components/ThemeProvider";
 import RoomJoin from "@/components/RoomJoin";
 import RoomHeader from "@/components/RoomHeader";
 import AudioControls from "@/components/AudioControls";
-import DeviceGrid from "@/components/DeviceGrid";
+import DeviceGrid, { type Device } from "@/components/DeviceGrid";
 import AudioVisualizer from "@/components/AudioVisualizer";
 import SyncStatus from "@/components/SyncStatus";
 import StreamingStatus from "@/components/StreamingStatus";
-import type { Device } from "@/components/DeviceGrid";
+import ConnectDevicesPanel from "@/components/ConnectDevicesPanel";
+import type { AudioSource, DeviceType } from "@shared/schema";
 import { webSocketClient } from "@/lib/websocket";
 import { audioCapture } from "@/lib/audioCapture";
 import { timeSyncClient } from "@/lib/timeSync";
-import { webRTCClient } from "@/lib/webrtc";
+import { webRTCClient, type PeerConnectionStatus } from "@/lib/webrtc";
 import { useToast } from "@/hooks/use-toast";
-
-interface AudioSource {
-  name: string;
-  type: "system" | "application" | "microphone";
-  isActive: boolean;
-}
 
 export default function Home() {
   const { toast } = useToast();
-  
+  const { theme, setTheme } = useTheme();
+
+  const [initialRoomCode] = useState<string>(() => {
+    const params = new URLSearchParams(window.location.search);
+    return (params.get("room") || "").trim().toUpperCase().slice(0, 6);
+  });
+
   // Room state
   const [currentRoom, setCurrentRoom] = useState<{ code: string; name: string } | null>(null);
+  const [hostDeviceId, setHostDeviceId] = useState<string | null>(null);
+  const [currentDeviceId, setCurrentDeviceId] = useState<string | null>(null);
   const [isConnected, setIsConnected] = useState(false);
   const [wsConnected, setWsConnected] = useState(false);
+  const [connectModalOpen, setConnectModalOpen] = useState(false);
 
   // Audio state
   const [isPlaying, setIsPlaying] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
   const [masterVolume, setMasterVolume] = useState(75);
   const [currentSource, setCurrentSource] = useState<AudioSource | null>(null);
-  const [syncLatency, setSyncLatency] = useState(12);
+  const [syncLatency, setSyncLatency] = useState(0);
   const [isCapturing, setIsCapturing] = useState(false);
   const [audioLevel, setAudioLevel] = useState(0);
   const [analyserNode, setAnalyserNode] = useState<AnalyserNode | null>(null);
-  const [levelIntervalRef, setLevelIntervalRef] = useState<NodeJS.Timeout | null>(null);
+  const [captureSuspended, setCaptureSuspended] = useState(false);
+  const [remoteAudioSuspended, setRemoteAudioSuspended] = useState(false);
+  const [receivingRemoteAudio, setReceivingRemoteAudio] = useState(false);
+  const audioOutputSuspended = captureSuspended || remoteAudioSuspended;
+
   const [syncStatus, setSyncStatus] = useState<{
     isActive: boolean;
     clockOffset: number;
     networkLatency: number;
-    accuracy: 'high' | 'medium' | 'low' | 'unknown';
+    accuracy: "high" | "medium" | "low" | "unknown";
   }>({
     isActive: false,
     clockOffset: 0,
     networkLatency: 0,
-    accuracy: 'unknown'
+    accuracy: "unknown",
   });
-  
-  // WebRTC streaming state
-  const [streamingStatus, setStreamingStatus] = useState({
+
+  const [streamingStatus, setStreamingStatus] = useState<{
+    totalPeers: number;
+    connectedPeers: number;
+    hostDevice: boolean;
+    isStreaming: boolean;
+    peerStates: Record<string, PeerConnectionStatus>;
+  }>({
     totalPeers: 0,
     connectedPeers: 0,
     hostDevice: false,
-    isStreaming: false
+    isStreaming: false,
+    peerStates: {},
   });
 
-  // Devices state  
-  const [devices, setDevices] = useState<Device[]>([
-    //todo: remove mock functionality
-    {
-      id: "device1",
-      name: "MacBook Pro",
-      type: "desktop",
-      position: { x: 25, y: 40 },
-      volume: 80,
-      isMuted: false,
-      isConnected: true,
-      latency: 12
-    },
-    {
-      id: "device2", 
-      name: "iPhone 15",
-      type: "mobile",
-      position: { x: 75, y: 60 },
-      volume: 65,
-      isMuted: false,
-      isConnected: true,
-      latency: 18
-    },
-    {
-      id: "device3",
-      name: "iPad Air",
-      type: "tablet", 
-      position: { x: 50, y: 25 },
-      volume: 0,
-      isMuted: true,
-      isConnected: false,
-      latency: 25
+  const [devices, setDevices] = useState<Device[]>([]);
+
+  // Refs to avoid stale closures inside WebSocket/WebRTC callbacks
+  const currentRoomRef = useRef(currentRoom);
+  currentRoomRef.current = currentRoom;
+
+  const isCapturingRef = useRef(isCapturing);
+  isCapturingRef.current = isCapturing;
+
+  const levelIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const clearLevelMonitor = useCallback(() => {
+    if (levelIntervalRef.current) {
+      clearInterval(levelIntervalRef.current);
+      levelIntervalRef.current = null;
     }
-  ]);
+  }, []);
 
-  // Mock available sources //todo: remove mock functionality
-  const availableSources: AudioSource[] = [
-    { name: "Spotify", type: "application", isActive: true },
-    { name: "Chrome Browser", type: "application", isActive: false },
-    { name: "YouTube Music", type: "application", isActive: false },
-    { name: "System Microphone", type: "microphone", isActive: false },
-  ];
+  const syncPeersWithRoom = useCallback(
+    async (roomDevices: Device[], myDeviceId: string | null) => {
+      if (!myDeviceId) return;
 
-  // WebSocket connection setup
-  useEffect(() => {
-    const connectWebSocket = async () => {
-      try {
-        await webSocketClient.connect();
-        setWsConnected(true);
-      } catch (error) {
-        console.error('Failed to connect to WebSocket:', error);
-        toast({
-          title: "Connection Error",
-          description: "Failed to connect to server. Please try again.",
-          variant: "destructive",
+      const activeIds = new Set(roomDevices.map((d) => d.id));
+      const existingStates = webRTCClient.getPeerStates();
+
+      // Remove peers no longer in room
+      for (const peerId of Object.keys(existingStates)) {
+        if (!activeIds.has(peerId)) {
+          webRTCClient.removePeer(peerId);
+        }
+      }
+
+      // Connect to all other connected peers in room
+      for (const dev of roomDevices) {
+        if (dev.id !== myDeviceId && dev.isConnected) {
+          await webRTCClient.handleNewPeer(dev.id, dev.id);
+        }
+      }
+    },
+    [],
+  );
+
+  const enterRoom = useCallback(
+    async (roomPayload: any, isCreator: boolean) => {
+      const ws = webSocketClient.getWebSocket();
+      const myDeviceId = webSocketClient.getDeviceId();
+
+      setCurrentRoom({ code: roomPayload.code, name: roomPayload.name });
+      setHostDeviceId(roomPayload.hostDeviceId || null);
+      setCurrentDeviceId(myDeviceId);
+      setIsConnected(true);
+      setDevices(roomPayload.devices || []);
+
+      if (roomPayload.playbackState) {
+        setCurrentSource(roomPayload.playbackState.source || null);
+        setIsPlaying(Boolean(roomPayload.playbackState.isPlaying));
+        setIsPaused(Boolean(roomPayload.playbackState.isPaused));
+        if (typeof roomPayload.playbackState.masterVolume === "number") {
+          setMasterVolume(roomPayload.playbackState.masterVolume);
+          webRTCClient.setMasterVolume(roomPayload.playbackState.masterVolume);
+        }
+        setStreamingStatus((prev) => ({
+          ...prev,
+          isStreaming: Boolean(roomPayload.playbackState.isStreaming),
+        }));
+      }
+
+      if (ws && myDeviceId) {
+        timeSyncClient.initialize(ws, myDeviceId);
+        await webRTCClient.initialize(
+          ws,
+          myDeviceId,
+          roomPayload.code,
+          isCreator || roomPayload.hostDeviceId === myDeviceId,
+        );
+        await syncPeersWithRoom(roomPayload.devices || [], myDeviceId);
+      }
+    },
+    [syncPeersWithRoom],
+  );
+
+  const stopLocalCaptureInternal = useCallback(
+    (notifyServer = true) => {
+      audioCapture.stopCapture(false);
+      clearLevelMonitor();
+      setIsCapturing(false);
+      setAnalyserNode(null);
+      setAudioLevel(0);
+      setCurrentSource(null);
+      setIsPlaying(false);
+      setIsPaused(false);
+      webRTCClient.setLocalStream(null);
+      setStreamingStatus((prev) => ({ ...prev, isStreaming: false }));
+
+      if (notifyServer && currentRoomRef.current && webSocketClient.isConnected()) {
+        webSocketClient.send({
+          type: "audio_stop",
+          roomCode: currentRoomRef.current.code,
+          deviceId: webSocketClient.getDeviceId() || "",
         });
+      }
+    },
+    [clearLevelMonitor],
+  );
+
+  useEffect(() => {
+    audioCapture.onCaptureEnded(() => {
+      stopLocalCaptureInternal(true);
+      toast({
+        title: "Audio Capture Stopped",
+        description: "The audio capture stream ended.",
+      });
+    });
+
+    audioCapture.onAudioStateChange((suspended) => {
+      setCaptureSuspended(suspended);
+    });
+
+    audioCapture.onPcmChunk((data, sampleRate) => {
+      const room = currentRoomRef.current;
+      const myId = webSocketClient.getDeviceId();
+      if (room && myId && webSocketClient.isConnected()) {
+        webSocketClient.send({
+          type: "audio_chunk",
+          roomCode: room.code,
+          deviceId: myId,
+          sampleRate,
+          data,
+        });
+      }
+    });
+
+    webRTCClient.onPeersChanged = (stats) => {
+      audioCapture.setPcmRelayEnabled(
+        isCapturingRef.current && webRTCClient.hasAnyUnconnectedPeer(),
+      );
+      setStreamingStatus((prev) => ({
+        ...prev,
+        totalPeers: stats.totalPeers,
+        connectedPeers: stats.connectedPeers,
+        hostDevice: stats.hostDevice,
+        peerStates: stats.peerStates,
+      }));
+    };
+
+    webRTCClient.onAudioOutputStateChanged = ({ suspended, receivingAudio }) => {
+      setRemoteAudioSuspended(suspended);
+      setReceivingRemoteAudio(receivingAudio);
+    };
+
+    webRTCClient.onRemotePlaybackControl = (action) => {
+      if (action === "start") {
+        setIsPlaying(true);
+        setIsPaused(false);
+      } else if (action === "pause") {
+        setIsPlaying(false);
+        setIsPaused(true);
+      } else if (action === "stop") {
+        setIsPlaying(false);
+        setIsPaused(false);
       }
     };
 
-    // WebSocket event handlers
-    webSocketClient.onConnect(() => {
+    timeSyncClient.onSyncUpdate = (status) => {
+      setSyncStatus(status);
+      const rounded = Math.round(status.networkLatency);
+      setSyncLatency(rounded);
+
+      const room = currentRoomRef.current;
+      const myDeviceId = webSocketClient.getDeviceId();
+      if (room && myDeviceId && webSocketClient.isConnected()) {
+        webSocketClient.send({
+          type: "latency_report",
+          roomCode: room.code,
+          deviceId: myDeviceId,
+          latency: rounded,
+        });
+        setDevices((prev) =>
+          prev.map((d) => (d.id === myDeviceId ? { ...d, latency: rounded } : d)),
+        );
+      }
+    };
+
+    const unsubConnect = webSocketClient.onConnect(() => {
       setWsConnected(true);
-      toast({
-        title: "Connected",
-        description: "Successfully connected to SyncCast server.",
-      });
+      setCurrentDeviceId(webSocketClient.getDeviceId());
     });
 
-    webSocketClient.onDisconnect(() => {
+    const unsubDisconnect = webSocketClient.onDisconnect(() => {
       setWsConnected(false);
       setIsConnected(false);
-      toast({
-        title: "Disconnected",
-        description: "Lost connection to server. Attempting to reconnect...",
-        variant: "destructive",
-      });
     });
 
-    webSocketClient.onMessage((message) => {
-      // Handle time sync messages
-      if (message.type === 'time_response' || message.type === 'sync_pong') {
+    const unsubMessage = webSocketClient.onMessage(async (message) => {
+      if (message.type === "connection_established") {
+        setCurrentDeviceId(message.deviceId);
+        return;
+      }
+
+      if (message.type === "time_response" || message.type === "sync_pong") {
         timeSyncClient.handleSyncMessage(message);
         return;
       }
-      
-      // Handle WebRTC signaling messages
-      if (message.type === 'webrtc-signal') {
-        handleWebRTCSignal(message);
+
+      if (message.type === "audio_chunk") {
+        if (message.fromPeer && message.data && message.sampleRate) {
+          webRTCClient.playRelayPcmChunk(
+            message.fromPeer,
+            message.data,
+            message.sampleRate,
+          );
+        }
         return;
       }
-      
-      handleWebSocketMessage(message);
-    });
 
-    // Set up time sync callbacks
-    timeSyncClient.onSyncUpdate = (status) => {
-      setSyncStatus(status);
-      console.log(`Time sync status: offset=${status.clockOffset.toFixed(2)}ms, latency=${status.networkLatency.toFixed(2)}ms, accuracy=${status.accuracy}`);
-    };
-
-    connectWebSocket();
-
-    return () => {
-      webSocketClient.disconnect();
-      timeSyncClient.stop();
-      webRTCClient.cleanup();
-      
-      // Cleanup audio capture
-      if (isCapturing) {
-        audioCapture.stopCapture();
-      }
-      
-      // Clear audio level interval
-      if (levelIntervalRef) {
-        clearInterval(levelIntervalRef);
-      }
-    };
-  }, []);
-
-  // Handle WebRTC signaling messages
-  const handleWebRTCSignal = async (message: any) => {
-    const { fromPeer, signalType, offer, answer, candidate } = message;
-    
-    try {
-      switch (signalType) {
-        case 'offer':
-          if (offer) {
-            await webRTCClient.handleOffer(fromPeer, offer);
-          }
-          break;
-        case 'answer':
-          if (answer) {
-            await webRTCClient.handleAnswer(fromPeer, answer);
-          }
-          break;
-        case 'ice-candidate':
-          if (candidate) {
-            await webRTCClient.handleIceCandidate(fromPeer, candidate);
-          }
-          break;
-        default:
-          console.warn('Unknown WebRTC signal type:', signalType);
-      }
-      
-      // Update streaming status
-      const stats = webRTCClient.getConnectionStats();
-      setStreamingStatus(stats);
-      
-    } catch (error) {
-      console.error('Error handling WebRTC signal:', error);
-      toast({
-        title: "Connection Error",
-        description: "Failed to establish peer connection.",
-        variant: "destructive",
-      });
-    }
-  };
-
-  const handleWebSocketMessage = (message: any) => {
-    switch (message.type) {
-      case 'room_created':
-        setCurrentRoom({
-          code: message.room.code,
-          name: message.room.name
-        });
-        setIsConnected(true);
-        setDevices(message.room.devices || []);
-        
-        // Initialize time sync and WebRTC when creating room
-        const ws = webSocketClient.getWebSocket();
-        const deviceId = webSocketClient.getDeviceId();
-        if (ws && deviceId) {
-          timeSyncClient.initialize(ws, deviceId);
-          
-          // Initialize WebRTC as host device
-          webRTCClient.initialize(ws, deviceId, message.room.code, true);
-          setStreamingStatus(prev => ({ ...prev, hostDevice: true }));
-        }
-        
-        toast({
-          title: "Room Created",
-          description: `Room ${message.room.code} created successfully.`,
-        });
-        break;
-      
-      case 'room_updated':
-        if (message.room.devices) {
-          setDevices(message.room.devices);
-        }
-        
-        // Initialize time sync and WebRTC when joining existing room
-        if (!syncStatus.isActive) {
-          const ws = webSocketClient.getWebSocket();
-          const deviceId = webSocketClient.getDeviceId();
-          if (ws && deviceId && currentRoom) {
-            timeSyncClient.initialize(ws, deviceId);
-            
-            // Initialize WebRTC as non-host device
-            webRTCClient.initialize(ws, deviceId, currentRoom.code, false);
-            setStreamingStatus(prev => ({ ...prev, hostDevice: false }));
-            
-            // Handle peer connections for all devices in room
-            message.room.devices.forEach((device: any) => {
-              if (device.id !== deviceId) {
-                webRTCClient.handleNewPeer(device.id, device.id);
+      if (message.type === "webrtc-signal") {
+        try {
+          switch (message.signalType) {
+            case "offer":
+              if (message.offer) {
+                await webRTCClient.handleOffer(message.fromPeer, message.offer);
               }
+              break;
+            case "answer":
+              if (message.answer) {
+                await webRTCClient.handleAnswer(message.fromPeer, message.answer);
+              }
+              break;
+            case "ice-candidate":
+              if (message.candidate) {
+                await webRTCClient.handleIceCandidate(message.fromPeer, message.candidate);
+              }
+              break;
+          }
+        } catch (error) {
+          console.error("Error handling WebRTC signal:", error);
+        }
+        return;
+      }
+
+      switch (message.type) {
+        case "room_created":
+          await enterRoom(message.room, true);
+          toast({
+            title: "Room Created",
+            description: `Share code ${message.room.code} or the QR code to connect other devices.`,
+          });
+          break;
+
+        case "room_joined":
+          await enterRoom(message.room, false);
+          toast({
+            title: "Joined Room",
+            description: `Connected to ${message.room.name} (${message.room.code}).`,
+          });
+          break;
+
+        case "room_updated": {
+          const room = message.room;
+          if (!room) break;
+
+          if (!currentRoomRef.current) {
+            await enterRoom(room, false);
+            break;
+          }
+
+          setDevices(room.devices || []);
+          if (room.hostDeviceId) {
+            setHostDeviceId(room.hostDeviceId);
+            webRTCClient.setHostRole(room.hostDeviceId === webSocketClient.getDeviceId());
+          }
+          await syncPeersWithRoom(room.devices || [], webSocketClient.getDeviceId());
+          break;
+        }
+
+        case "device_left":
+        case "device_disconnected":
+          webRTCClient.removePeer(message.deviceId);
+          if (message.room) {
+            setDevices(message.room.devices || []);
+            if (message.room.hostDeviceId) {
+              setHostDeviceId(message.room.hostDeviceId);
+              webRTCClient.setHostRole(
+                message.room.hostDeviceId === webSocketClient.getDeviceId(),
+              );
+            }
+          } else {
+            setDevices((prev) => prev.filter((d) => d.id !== message.deviceId));
+          }
+          break;
+
+        case "device_moved":
+          setDevices((prev) =>
+            prev.map((d) =>
+              d.id === message.deviceId ? { ...d, position: message.position } : d,
+            ),
+          );
+          break;
+
+        case "device_volume_changed":
+          setDevices((prev) =>
+            prev.map((d) =>
+              d.id === message.deviceId ? { ...d, volume: message.volume } : d,
+            ),
+          );
+          if (message.deviceId === webSocketClient.getDeviceId()) {
+            webRTCClient.setMasterVolume(message.volume);
+          } else {
+            webRTCClient.setPeerVolume(message.deviceId, message.volume);
+          }
+          break;
+
+        case "device_mute_changed":
+          setDevices((prev) =>
+            prev.map((d) =>
+              d.id === message.deviceId ? { ...d, isMuted: message.isMuted } : d,
+            ),
+          );
+          if (message.deviceId === webSocketClient.getDeviceId()) {
+            webRTCClient.setLocalMuted(message.isMuted);
+          }
+          break;
+
+        case "device_latency_updated":
+          setDevices((prev) =>
+            prev.map((d) =>
+              d.id === message.deviceId ? { ...d, latency: message.latency } : d,
+            ),
+          );
+          break;
+
+        case "audio_stream_started":
+          setCurrentSource({
+            name: message.source.name,
+            type: message.source.type,
+            isActive: true,
+          });
+          setIsPlaying(true);
+          setIsPaused(false);
+          setStreamingStatus((prev) => ({ ...prev, isStreaming: true }));
+          if (message.hostDeviceId !== webSocketClient.getDeviceId()) {
+            toast({
+              title: "Audio Stream Started",
+              description: `Receiving "${message.source.name}" from host.`,
             });
           }
-        }
-        
-        // Always handle peer lifecycle changes
-        if (message.room.devices) {
-          const currentDeviceId = webSocketClient.getDeviceId();
-          // Check for new peers
-          message.room.devices.forEach((device: any) => {
-            if (device.id !== currentDeviceId && !devices.find(d => d.id === device.id)) {
-              webRTCClient.handleNewPeer(device.id, device.id);
-            }
+          break;
+
+        case "audio_stream_stopped":
+          if (!isCapturingRef.current) {
+            setCurrentSource(null);
+            setIsPlaying(false);
+            setIsPaused(false);
+          }
+          setStreamingStatus((prev) => ({ ...prev, isStreaming: false }));
+          break;
+
+        case "playback_control":
+          if (message.action === "play") {
+            setIsPlaying(true);
+            setIsPaused(false);
+            webRTCClient.resumeAudioOutput();
+          } else if (message.action === "pause") {
+            setIsPlaying(false);
+            setIsPaused(true);
+          } else if (message.action === "stop") {
+            setIsPlaying(false);
+            setIsPaused(false);
+          } else if (
+            message.action === "volume" &&
+            typeof message.masterVolume === "number"
+          ) {
+            setMasterVolume(message.masterVolume);
+            webRTCClient.setMasterVolume(message.masterVolume);
+          }
+          break;
+
+        case "error":
+          toast({
+            title: "Server Error",
+            description: message.message,
+            variant: "destructive",
           });
-        }
-        break;
-      
-      case 'device_moved':
-        setDevices(prev => prev.map(device => 
-          device.id === message.deviceId 
-            ? { ...device, position: message.position }
-            : device
-        ));
-        break;
-      
-      case 'device_volume_changed':
-        setDevices(prev => prev.map(device => 
-          device.id === message.deviceId 
-            ? { ...device, volume: message.volume }
-            : device
-        ));
-        break;
-      
-      case 'device_mute_changed':
-        setDevices(prev => prev.map(device => 
-          device.id === message.deviceId 
-            ? { ...device, isMuted: message.isMuted }
-            : device
-        ));
-        break;
-      
-      case 'audio_stream_started':
-        toast({
-          title: "Audio Stream Started",
-          description: `Audio streaming started by ${message.hostDeviceId}`,
-        });
-        break;
-      
-      case 'audio_stream_stopped':
-        toast({
-          title: "Audio Stream Stopped", 
-          description: `Audio streaming stopped by ${message.hostDeviceId}`,
-        });
-        break;
-      
-      case 'error':
-        toast({
-          title: "Error",
-          description: message.message,
-          variant: "destructive",
-        });
-        break;
-      
-      default:
-        console.log('Unhandled WebSocket message:', message);
-    }
-  };
+          break;
+      }
+    });
+
+    webSocketClient.connect().catch(() => {
+      toast({
+        title: "Connection Error",
+        description: "Unable to reach SyncCast server. Retrying automatically...",
+        variant: "destructive",
+      });
+    });
+
+    return () => {
+      unsubConnect();
+      unsubDisconnect();
+      unsubMessage();
+      clearLevelMonitor();
+      audioCapture.onCaptureEnded(null);
+      audioCapture.onAudioStateChange(null);
+      audioCapture.onPcmChunk(null);
+      audioCapture.setPcmRelayEnabled(false);
+      audioCapture.stopCapture(false);
+      timeSyncClient.stop();
+      webRTCClient.cleanup();
+      webSocketClient.disconnect();
+    };
+  }, [clearLevelMonitor, enterRoom, stopLocalCaptureInternal, syncPeersWithRoom, toast]);
 
   // Room handlers
-  const handleCreateRoom = (roomName: string) => {
+  const handleCreateRoom = (
+    roomName: string,
+    device: { name: string; type: DeviceType },
+  ) => {
     if (!wsConnected) {
       toast({
         title: "Not Connected",
-        description: "Please wait for connection to server.",
+        description: "Waiting for connection to SyncCast server.",
         variant: "destructive",
       });
       return;
     }
 
-    const deviceName = `${navigator.platform} Device`;
-    const deviceType = /Mobile|Android|iPhone|iPad/.test(navigator.userAgent) 
-      ? "mobile" 
-      : "desktop";
-
     webSocketClient.send({
-      type: 'create_room',
+      type: "create_room",
       roomName,
-      device: {
-        name: deviceName,
-        type: deviceType as any
-      }
+      device,
     });
-    
-    console.log(`Creating room: ${roomName}`);
   };
 
-  const handleJoinRoom = (roomCode: string) => {
+  const handleJoinRoom = (
+    roomCode: string,
+    device: { name: string; type: DeviceType },
+  ) => {
     if (!wsConnected) {
       toast({
         title: "Not Connected",
-        description: "Please wait for connection to server.",
+        description: "Waiting for connection to SyncCast server.",
         variant: "destructive",
       });
       return;
     }
 
-    const deviceName = `${navigator.platform} Device`;
-    const deviceType = /Mobile|Android|iPhone|iPad/.test(navigator.userAgent) 
-      ? "mobile" 
-      : "desktop";
-
     webSocketClient.send({
-      type: 'join_room',
-      roomCode,
-      device: {
-        name: deviceName,
-        type: deviceType as any
-      }
+      type: "join_room",
+      roomCode: roomCode.trim().toUpperCase(),
+      device,
     });
-    
-    console.log(`Joining room: ${roomCode}`);
   };
 
   const handleLeaveRoom = () => {
+    stopLocalCaptureInternal(false);
+    timeSyncClient.stop();
+    webRTCClient.cleanup();
+
     if (currentRoom && wsConnected) {
       webSocketClient.send({
-        type: 'leave_room',
+        type: "leave_room",
         roomCode: currentRoom.code,
-        deviceId: webSocketClient.getDeviceId() || ''
+        deviceId: webSocketClient.getDeviceId() || "",
       });
     }
-    
+
     setCurrentRoom(null);
+    setHostDeviceId(null);
+    setDevices([]);
     setIsConnected(false);
-    setIsPlaying(false);
-    setIsPaused(false);
-    setCurrentSource(null);
-    console.log("Left room");
+    setReceivingRemoteAudio(false);
+    setCaptureSuspended(false);
+    setRemoteAudioSuspended(false);
+    setSyncStatus({
+      isActive: false,
+      clockOffset: 0,
+      networkLatency: 0,
+      accuracy: "unknown",
+    });
+
+    // Clear ?room=... from URL when leaving
+    if (window.location.search) {
+      window.history.replaceState({}, "", window.location.pathname);
+    }
   };
 
-  // Audio handlers
-  const handlePlay = () => {
-    if (currentSource) {
-      setIsPlaying(true);
-      setIsPaused(false);
-      console.log("Starting playback");
+  const startCaptureWithStream = async (
+    stream: MediaStream,
+    sourceName: string,
+    sourceType: AudioSource["type"],
+  ) => {
+    setIsCapturing(true);
+    setIsPlaying(true);
+    setIsPaused(false);
+
+    const analyser = audioCapture.getAnalyserNode();
+    setAnalyserNode(analyser);
+
+    clearLevelMonitor();
+    levelIntervalRef.current = setInterval(() => {
+      if (audioCapture.isCapturing()) {
+        setAudioLevel(audioCapture.getAudioLevel());
+      } else {
+        clearLevelMonitor();
+      }
+    }, 100);
+
+    const source: AudioSource = {
+      name: sourceName,
+      type: sourceType,
+      isActive: true,
+    };
+    setCurrentSource(source);
+
+    const selfDevice = devices.find((d) => d.id === currentDeviceId);
+    audioCapture.setMonitorVolume(masterVolume, selfDevice?.isMuted ?? false);
+    audioCapture.setPcmRelayEnabled(webRTCClient.hasAnyUnconnectedPeer());
+
+    await webRTCClient.setLocalStream(stream);
+    setStreamingStatus((prev) => ({ ...prev, isStreaming: true }));
+
+    if (currentRoom && wsConnected) {
+      webSocketClient.send({
+        type: "audio_start",
+        roomCode: currentRoom.code,
+        deviceId: webSocketClient.getDeviceId() || "",
+        source: { name: source.name, type: source.type },
+      });
+    }
+
+    toast({
+      title: "Broadcasting Audio",
+      description: `Streaming "${sourceName}" to all connected devices in the room.`,
+    });
+  };
+
+  const handleStartSystemCapture = async () => {
+    try {
+      const capabilities = (audioCapture.constructor as any).getBrowserCapabilities();
+      if (!capabilities.supportsSystemAudio) {
+        toast({
+          title: "System Audio Unavailable",
+          description:
+            "This browser doesn't support system audio capture. Try Microphone, Audio File, or Sync Test Beat.",
+          variant: "destructive",
+        });
+        return;
+      }
+
+      const stream = await audioCapture.startSystemCapture();
+      await startCaptureWithStream(stream, "System / Tab Audio", "system");
+    } catch (error: any) {
+      setIsCapturing(false);
+      toast({
+        title: "Audio Capture Failed",
+        description: error.message || "Failed to capture system audio.",
+        variant: "destructive",
+      });
+    }
+  };
+
+  const handleStartMicCapture = async () => {
+    try {
+      const stream = await audioCapture.startMicrophoneCapture();
+      await startCaptureWithStream(stream, "Microphone Input", "microphone");
+    } catch (error: any) {
+      setIsCapturing(false);
+      toast({
+        title: "Microphone Capture Failed",
+        description: error.message || "Failed to access microphone.",
+        variant: "destructive",
+      });
+    }
+  };
+
+  const handleStartFileCapture = async (file: File) => {
+    try {
+      const stream = await audioCapture.startFileCapture(file);
+      await startCaptureWithStream(stream, file.name, "file");
+    } catch (error: any) {
+      setIsCapturing(false);
+      toast({
+        title: "File Playback Failed",
+        description: error.message || "Could not decode selected audio file.",
+        variant: "destructive",
+      });
+    }
+  };
+
+  const handleStartTestTone = async () => {
+    try {
+      const stream = await audioCapture.startTestToneCapture();
+      await startCaptureWithStream(stream, "Sync Test Beat", "tone");
+    } catch (error: any) {
+      setIsCapturing(false);
+      toast({
+        title: "Test Beat Failed",
+        description: error.message || "Could not start test beat.",
+        variant: "destructive",
+      });
+    }
+  };
+
+  const handlePlay = async () => {
+    setIsPlaying(true);
+    setIsPaused(false);
+    await audioCapture.resumeCaptureOutput();
+    audioCapture.setLocalMonitorPlayback(true);
+    webRTCClient.startSynchronizedPlayback();
+    if (currentRoom && wsConnected) {
+      webSocketClient.send({
+        type: "playback_control",
+        roomCode: currentRoom.code,
+        deviceId: webSocketClient.getDeviceId() || "",
+        action: "play",
+      });
     }
   };
 
   const handlePause = () => {
     setIsPlaying(false);
     setIsPaused(true);
-    console.log("Pausing playback");
+    audioCapture.setLocalMonitorPlayback(false);
+    webRTCClient.pauseSynchronizedPlayback();
+    if (currentRoom && wsConnected) {
+      webSocketClient.send({
+        type: "playback_control",
+        roomCode: currentRoom.code,
+        deviceId: webSocketClient.getDeviceId() || "",
+        action: "pause",
+      });
+    }
   };
 
   const handleStop = () => {
-    setIsPlaying(false);
-    setIsPaused(false);
-    console.log("Stopping playback");
-  };
-
-  const handleSourceSelect = (source: AudioSource) => {
-    setCurrentSource(source);
-    console.log(`Selected audio source: ${source.name}`);
-  };
-
-  const handleStartCapture = async () => {
-    try {
-      if (isCapturing) {
-        // Stop capture
-        audioCapture.stopCapture();
-        setIsCapturing(false);
-        setCurrentSource(null);
-        setAnalyserNode(null);
-        setAudioLevel(0);
-        
-        // Clear audio level interval
-        if (levelIntervalRef) {
-          clearInterval(levelIntervalRef);
-          setLevelIntervalRef(null);
-        }
-        
-        // Stop WebRTC streaming
-        setStreamingStatus(prev => ({ ...prev, isStreaming: false }));
-        
-        // Notify WebSocket
-        if (currentRoom && wsConnected) {
-          webSocketClient.send({
-            type: 'audio_stop',
-            roomCode: currentRoom.code,
-            deviceId: webSocketClient.getDeviceId() || ''
-          });
-        }
-        
-        toast({
-          title: "Audio Capture Stopped",
-          description: "System audio capture has been stopped.",
-        });
-        
-        console.log("System audio capture stopped");
-        return;
-      }
-
-      // Check browser support
-      const capabilities = (audioCapture.constructor as any).getBrowserCapabilities();
-      if (!capabilities.supportsSystemAudio) {
-        toast({
-          title: "Browser Not Supported",
-          description: `${capabilities.browser} doesn't support system audio capture. Please use Chrome, Edge, or Firefox.`,
-          variant: "destructive",
-        });
-        return;
-      }
-
-      // Start system audio capture
-      const stream = await audioCapture.startSystemCapture();
-      setIsCapturing(true);
-      
-      // Get analyser node for visualization
-      const analyser = audioCapture.getAnalyserNode();
-      setAnalyserNode(analyser);
-      
-      // Set up audio level monitoring
-      const levelInterval = setInterval(() => {
-        if (audioCapture.isCapturing()) {
-          const level = audioCapture.getAudioLevel();
-          setAudioLevel(level);
-        } else {
-          clearInterval(levelInterval);
-          setLevelIntervalRef(null);
-        }
-      }, 100);
-      setLevelIntervalRef(levelInterval);
-
-      // Set current audio source
-      const systemSource: AudioSource = {
-        name: "System Audio",
-        type: "system", 
-        isActive: true
-      };
-      setCurrentSource(systemSource);
-
-      // Set local stream for WebRTC streaming
-      await webRTCClient.setLocalStream(stream);
-      console.log('Local audio stream set for WebRTC');
-      
-      // Update streaming status
-      const stats = webRTCClient.getConnectionStats();
-      setStreamingStatus({ ...stats, isStreaming: true });
-
-      // Notify WebSocket
-      if (currentRoom && wsConnected) {
-        webSocketClient.send({
-          type: 'audio_start',
-          roomCode: currentRoom.code,
-          deviceId: webSocketClient.getDeviceId() || '',
-          source: {
-            name: systemSource.name,
-            type: systemSource.type
-          }
-        });
-      }
-
-      toast({
-        title: "Audio Capture Started",
-        description: "System audio is now being captured and can be synchronized.",
+    if (isCapturing) {
+      stopLocalCaptureInternal(true);
+    } else {
+      setIsPlaying(false);
+      setIsPaused(false);
+      webRTCClient.stopSynchronizedPlayback();
+    }
+    if (currentRoom && wsConnected) {
+      webSocketClient.send({
+        type: "playback_control",
+        roomCode: currentRoom.code,
+        deviceId: webSocketClient.getDeviceId() || "",
+        action: "stop",
       });
+    }
+  };
 
-      console.log("System audio capture started successfully");
+  const handleMasterVolumeChange = (volume: number) => {
+    setMasterVolume(volume);
+    const selfDevice = devices.find((d) => d.id === currentDeviceId);
+    audioCapture.setMonitorVolume(volume, selfDevice?.isMuted ?? false);
+    webRTCClient.setMasterVolume(volume);
 
-    } catch (error: any) {
-      console.error("Failed to start system audio capture:", error);
-      setIsCapturing(false);
-      
-      toast({
-        title: "Audio Capture Failed",
-        description: error.message || "Failed to start system audio capture.",
-        variant: "destructive",
+    if (currentRoom && wsConnected) {
+      webSocketClient.send({
+        type: "playback_control",
+        roomCode: currentRoom.code,
+        deviceId: webSocketClient.getDeviceId() || "",
+        action: "volume",
+        masterVolume: volume,
       });
     }
   };
@@ -549,151 +744,203 @@ export default function Home() {
   const handleDeviceMove = (deviceId: string, position: { x: number; y: number }) => {
     if (currentRoom && wsConnected) {
       webSocketClient.send({
-        type: 'device_move',
+        type: "device_move",
         roomCode: currentRoom.code,
         deviceId,
-        position
+        position,
       });
     }
-    
-    // Update local state optimistically
-    setDevices(prev => prev.map(device => 
-      device.id === deviceId ? { ...device, position } : device
-    ));
-    console.log(`Moved device ${deviceId} to position:`, position);
+    setDevices((prev) =>
+      prev.map((d) => (d.id === deviceId ? { ...d, position } : d)),
+    );
   };
 
   const handleVolumeChange = (deviceId: string, volume: number) => {
     if (currentRoom && wsConnected) {
       webSocketClient.send({
-        type: 'volume_change',
+        type: "volume_change",
         roomCode: currentRoom.code,
         deviceId,
-        volume
+        volume,
       });
     }
-    
-    // Update local state optimistically
-    setDevices(prev => prev.map(device => 
-      device.id === deviceId ? { ...device, volume } : device
-    ));
+
+    if (deviceId === currentDeviceId) {
+      const selfDevice = devices.find((d) => d.id === currentDeviceId);
+      audioCapture.setMonitorVolume(volume, selfDevice?.isMuted ?? false);
+      webRTCClient.setMasterVolume(volume);
+    } else {
+      webRTCClient.setPeerVolume(deviceId, volume);
+    }
+
+    setDevices((prev) =>
+      prev.map((d) => (d.id === deviceId ? { ...d, volume } : d)),
+    );
   };
 
   const handleMuteToggle = (deviceId: string) => {
+    const target = devices.find((d) => d.id === deviceId);
+    const nextMuted = target ? !target.isMuted : true;
+
     if (currentRoom && wsConnected) {
       webSocketClient.send({
-        type: 'mute_toggle',
+        type: "mute_toggle",
         roomCode: currentRoom.code,
-        deviceId
+        deviceId,
       });
     }
-    
-    // Update local state optimistically
-    setDevices(prev => prev.map(device => 
-      device.id === deviceId ? { ...device, isMuted: !device.isMuted } : device
-    ));
+
+    if (deviceId === currentDeviceId) {
+      audioCapture.setMonitorVolume(target?.volume ?? masterVolume, nextMuted);
+      webRTCClient.setLocalMuted(nextMuted);
+    } else {
+      webRTCClient.setPeerMuted(deviceId, nextMuted);
+    }
+
+    setDevices((prev) =>
+      prev.map((d) => (d.id === deviceId ? { ...d, isMuted: nextMuted } : d)),
+    );
   };
 
-  // If not in a room, show join/create interface
+  const handleRenameCurrentDevice = (name: string) => {
+    if (!currentRoom || !currentDeviceId || !wsConnected) return;
+    localStorage.setItem("synccast-device-name", name);
+    webSocketClient.send({
+      type: "device_update",
+      roomCode: currentRoom.code,
+      deviceId: currentDeviceId,
+      name,
+    });
+    setDevices((prev) =>
+      prev.map((d) => (d.id === currentDeviceId ? { ...d, name } : d)),
+    );
+  };
+
+  const handleEnableAudioOutput = async () => {
+    const captureOk = isCapturing ? await audioCapture.resumeCaptureOutput() : true;
+    const remoteOk = await webRTCClient.resumeAudioOutput();
+    if (captureOk && remoteOk) {
+      toast({
+        title: "Audio Enabled",
+        description: "This device is ready to play synchronized audio.",
+      });
+    }
+  };
+
   if (!currentRoom) {
     return (
-      <ThemeProvider defaultTheme="dark">
-        <RoomJoin
-          onCreateRoom={handleCreateRoom}
-          onJoinRoom={handleJoinRoom}
-          isConnected={wsConnected}
-        />
-      </ThemeProvider>
+      <RoomJoin
+        onCreateRoom={handleCreateRoom}
+        onJoinRoom={handleJoinRoom}
+        onRetryConnection={() => webSocketClient.connect().catch(() => {})}
+        isConnected={wsConnected}
+        initialRoomCode={initialRoomCode}
+      />
     );
   }
 
-  // Main room interface
-  return (
-    <ThemeProvider defaultTheme="dark">
-      <div className="min-h-screen bg-background">
-        <RoomHeader
-          roomCode={currentRoom.code}
-          roomName={currentRoom.name}
-          connectedDevices={devices.filter(d => d.isConnected).length}
-          isConnected={isConnected}
-          syncLatency={syncLatency}
-          onLeaveRoom={handleLeaveRoom}
-          onToggleTheme={() => {
-            // Theme toggle handled by ThemeProvider context
-            console.log("Toggle theme");
-          }}
-          isDarkMode={true}
-        />
+  const isDarkMode =
+    theme === "dark" ||
+    (theme === "system" &&
+      window.matchMedia("(prefers-color-scheme: dark)").matches);
 
-        <div className="container mx-auto p-6 space-y-8">
-          {/* Two-column layout on larger screens */}
-          <div className="grid gap-8 lg:grid-cols-2">
-            {/* Left column - Audio controls */}
-            <div className="space-y-6">
-              <AudioControls
-                isPlaying={isPlaying}
-                isPaused={isPaused}
-                masterVolume={masterVolume}
-                syncLatency={syncLatency}
-                connectedDevices={devices.filter(d => d.isConnected).length}
-                currentSource={currentSource}
-                availableSources={availableSources}
-                onPlay={handlePlay}
-                onPause={handlePause}
-                onStop={handleStop}
-                onVolumeChange={setMasterVolume}
-                onSourceSelect={handleSourceSelect}
-                onStartCapture={handleStartCapture}
+  const connectedDeviceCount = devices.filter((d) => d.isConnected).length;
+
+  return (
+    <div className="min-h-screen bg-background">
+      <RoomHeader
+        roomCode={currentRoom.code}
+        roomName={currentRoom.name}
+        connectedDevices={connectedDeviceCount}
+        isConnected={isConnected && wsConnected}
+        syncLatency={syncLatency}
+        onLeaveRoom={handleLeaveRoom}
+        onToggleTheme={() => setTheme(isDarkMode ? "light" : "dark")}
+        onOpenConnectModal={() => setConnectModalOpen(true)}
+        isDarkMode={isDarkMode}
+      />
+
+      <div className="container mx-auto p-4 sm:p-6 space-y-6">
+        <div className="grid gap-6 lg:grid-cols-2">
+          {/* Left column - Audio controls & status */}
+          <div className="space-y-6">
+            <AudioControls
+              isPlaying={isPlaying}
+              isPaused={isPaused}
+              isCapturing={isCapturing}
+              masterVolume={masterVolume}
+              syncLatency={syncLatency}
+              connectedDevices={connectedDeviceCount}
+              currentSource={currentSource}
+              audioOutputSuspended={audioOutputSuspended}
+              receivingRemoteAudio={receivingRemoteAudio}
+              onPlay={handlePlay}
+              onPause={handlePause}
+              onStop={handleStop}
+              onVolumeChange={handleMasterVolumeChange}
+              onStartSystemCapture={handleStartSystemCapture}
+              onStartMicCapture={handleStartMicCapture}
+              onStartFileCapture={handleStartFileCapture}
+              onStartTestTone={handleStartTestTone}
+              onStopCapture={() => stopLocalCaptureInternal(true)}
+              onEnableAudioOutput={handleEnableAudioOutput}
+            />
+
+            {(isCapturing || currentSource) && (
+              <AudioVisualizer
+                analyserNode={analyserNode}
+                isActive={isCapturing}
+                audioLevel={audioLevel}
               />
-              
-              {/* Audio Visualizer */}
-              {(isCapturing || currentSource) && (
-                <AudioVisualizer
-                  analyserNode={analyserNode}
-                  isActive={isCapturing}
-                  audioLevel={audioLevel}
-                />
-              )}
-              
-              {/* Time Sync Status */}
+            )}
+
+            <div className="grid gap-4 sm:grid-cols-2">
               <SyncStatus
                 isActive={syncStatus.isActive}
                 clockOffset={syncStatus.clockOffset}
                 networkLatency={syncStatus.networkLatency}
                 accuracy={syncStatus.accuracy}
               />
-              
-              {/* Streaming Status */}
-              {currentRoom && (
-                <StreamingStatus
-                  totalPeers={streamingStatus.totalPeers}
-                  connectedPeers={streamingStatus.connectedPeers}
-                  hostDevice={streamingStatus.hostDevice}
-                  isStreaming={streamingStatus.isStreaming}
-                />
-              )}
-            </div>
 
-            {/* Right column - Device grid */}
-            <div>
-              <DeviceGrid
-                devices={devices}
-                onDeviceMove={handleDeviceMove}
-                onVolumeChange={handleVolumeChange}
-                onMuteToggle={handleMuteToggle}
+              <StreamingStatus
+                totalPeers={streamingStatus.totalPeers}
+                connectedPeers={streamingStatus.connectedPeers}
+                hostDevice={streamingStatus.hostDevice}
+                isStreaming={streamingStatus.isStreaming}
               />
             </div>
           </div>
 
-          {/* Footer info */}
-          <div className="text-center text-sm text-muted-foreground border-t pt-6">
-            <p>
-              SyncCast enables multi-device audio synchronization across any application. 
-              Share your screen audio to sync music, videos, games, and more.
-            </p>
+          {/* Right column - Multi-device connection hub & spatial grid */}
+          <div className="space-y-6">
+            <ConnectDevicesPanel
+              roomCode={currentRoom.code}
+              roomName={currentRoom.name}
+              connectedDevicesCount={connectedDeviceCount}
+              modalOpen={connectModalOpen}
+              onModalOpenChange={setConnectModalOpen}
+            />
+
+            <DeviceGrid
+              devices={devices}
+              currentDeviceId={currentDeviceId}
+              hostDeviceId={hostDeviceId}
+              peerStates={streamingStatus.peerStates}
+              onDeviceMove={handleDeviceMove}
+              onVolumeChange={handleVolumeChange}
+              onMuteToggle={handleMuteToggle}
+              onRenameCurrentDevice={handleRenameCurrentDevice}
+              onOpenConnectModal={() => setConnectModalOpen(true)}
+            />
           </div>
         </div>
+
+        <div className="text-center text-xs text-muted-foreground border-t pt-6">
+          <p>
+            SyncCast synchronizes audio across connected devices over WebRTC with NTP-style clock alignment.
+          </p>
+        </div>
       </div>
-    </ThemeProvider>
+    </div>
   );
 }

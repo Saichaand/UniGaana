@@ -56,6 +56,9 @@ export default function DeviceGridExample() {
   return (
     <DeviceGrid
       devices={devices}
+      currentDeviceId="device1"
+      hostDeviceId="device1"
+      peerStates={{ device2: "connected", device3: "disconnected" }}
       onDeviceMove={handleDeviceMove}
       onVolumeChange={handleVolumeChange}
       onMuteToggle={handleMuteToggle}
